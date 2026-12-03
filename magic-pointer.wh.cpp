@@ -142,9 +142,13 @@ when its settings change. Without it, the API key or the browser is used. **Anti
 the default is Gemini 4 Hydrogen at Low effort.
 
 Each question starts `agy` in a sandbox, so answers take several seconds to
-start, more when it searches the web. Smart suggestions and Translate keep
-using the API key unless you turn on **Antigravity for Smart suggestions and
-Translate**. Every request is saved in Antigravity's own conversation history.
+start, more when it searches the web. While it works, the card's status line
+says what it is doing, such as the web search it runs; Antigravity doesn't
+share its thinking itself. Each card is one conversation in Antigravity's own
+history: follow-up questions continue it and only send the new question.
+Retrying an answer, an error or a change of selection starts a new one. Smart
+suggestions and Translate keep using the API key unless you turn on
+**Antigravity for Smart suggestions and Translate**.
 
 ## Text recognition
 
@@ -11543,6 +11547,7 @@ struct AiMessage {
     bool partial = false;  // More suggestions are on the way.
     std::wstring text;
     std::vector<std::wstring> suggestions;
+    std::wstring conversation;  // agy conversation to continue, after Done.
 };
 
 struct ChatTurn {
@@ -11568,6 +11573,8 @@ struct AiJob {
     std::atomic<HINTERNET> request{nullptr};
     std::atomic<HANDLE> processGroup{nullptr};  // Job object holding agy.
     std::wstring program;                       // agy.exe.
+    std::wstring conversation;    // agy conversation to continue, if any.
+    std::string conversationId;   // The agy conversation that answered.
 
     void Cancel() {
         canceled = true;
@@ -12539,6 +12546,7 @@ void PostAiMessage(AiJob& job,
     message->partial = partial;
     message->text = std::move(text);
     message->suggestions = std::move(suggestions);
+    message->conversation = FromUtf8(job.conversationId);
     PostOwned(job.notify, WM_APP_AI, std::move(message));
 }
 
@@ -12658,6 +12666,9 @@ std::wstring AntigravityProgram(const std::wstring& configuredPath) {
 }
 
 std::string AntigravityPrompt(const AiJob& job, const std::vector<std::wstring>& files) {
+    if (!job.conversation.empty() && !job.history.empty()) {
+        return job.history.back().text;  // agy has the rest of the conversation.
+    }
     std::string prompt = SystemInstruction(job);
     if (!files.empty()) {
         prompt += "\n\nWhat they selected is in the image file";
@@ -12725,6 +12736,9 @@ bool StartAntigravity(AiJob& job,
     }
     if (const std::wstring effort = SanitizeModel(job.effort); !effort.empty()) {
         command += L" --effort " + effort;
+    }
+    if (const std::wstring id = SanitizeModel(job.conversation); !id.empty()) {
+        command += L" --conversation " + id;
     }
     command += job.suggestions ? L" --print-timeout 90s" : L" --print-timeout 10m";
     command += L" --input-format stream-json --output-format stream-json -p=";
@@ -12809,6 +12823,32 @@ bool StartAntigravity(AiJob& job,
     return true;
 }
 
+// What agy is doing, from a tool step, for the card's status line.
+std::wstring AntigravityActivity(const Json& step) {
+    const std::string tool = JsonText(step.Get("tool_name"));
+    if (tool == "read_file" || tool == "view_file") {
+        return L"Looking at the selection";  // The only files it's given.
+    }
+    std::wstring activity =
+        tool == "search_web" ? L"Searching the web"
+        : tool == "read_url_content" || tool.find("browser") != std::string::npos
+            ? L"Reading the web"
+            : L"Working (" + FromUtf8(tool) + L")";
+    if (const Json* parameters = JsonPath(step, {"tool_info", "parameters"});
+        parameters && parameters->type == Json::Type::Object) {
+        for (const JsonField& field : parameters->fields) {
+            if (field.value.IsString() && !field.value.string.empty()) {
+                std::wstring detail = FromUtf8(field.value.string);
+                if (detail.size() > 80) {
+                    detail = detail.substr(0, 79) + L"…";
+                }
+                return activity + L": " + detail;
+            }
+        }
+    }
+    return activity;
+}
+
 void RunAntigravityJob(AiJob& job) {
     const std::wstring name = JobAssistantName(job);
     auto fail = [&](const std::wstring& error) {
@@ -12834,7 +12874,9 @@ void RunAntigravityJob(AiJob& job) {
 
     std::vector<std::wstring> files;
     const HRESULT coInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    for (size_t i = 0; i < job.images.size() && !job.canceled; i++) {
+    // A continued conversation has already seen the selection.
+    for (size_t i = 0; job.conversation.empty() && i < job.images.size() && !job.canceled;
+         i++) {
         std::vector<uint8_t> jpeg;
         const Image scaled = DownscaleImage(
             *job.images[i], job.suggestions ? kSuggestionImageSize : kAnswerImageSize);
@@ -12871,6 +12913,7 @@ void RunAntigravityJob(AiJob& job) {
     std::string answer;
     std::string status;
     std::string error;
+    std::string conversation;
     double firstText = -1;
     size_t shownSuggestions = 0;
     auto onLine = [&](const std::string& line) {
@@ -12884,6 +12927,7 @@ void RunAntigravityJob(AiJob& job) {
         const std::string event = JsonText(root.Get("event"));
         if (event == "result") {
             status = JsonText(JsonPath(root, {"result", "status"}));
+            conversation = JsonText(JsonPath(root, {"result", "conversation_id"}));
             if (std::string text = JsonText(JsonPath(root, {"result", "error"}));
                 !text.empty()) {
                 error = std::move(text);
@@ -12896,8 +12940,16 @@ void RunAntigravityJob(AiJob& job) {
             }
             return;
         }
-        if (event != "step_update" ||
-            JsonText(JsonPath(root, {"step_update", "step_type"})) != "agent_response") {
+        if (event != "step_update") {
+            return;
+        }
+        const std::string stepType = JsonText(JsonPath(root, {"step_update", "step_type"}));
+        if (stepType == "tool" && !job.suggestions &&
+            JsonText(JsonPath(root, {"step_update", "state"})) == "ACTIVE") {
+            PostAiMessage(job, AiEvent::Note, AntigravityActivity(*root.Get("step_update")));
+            return;
+        }
+        if (stepType != "agent_response") {
             return;
         }
         const std::string text = JsonText(JsonPath(root, {"step_update", "text_delta"}));
@@ -12952,6 +13004,18 @@ void RunAntigravityJob(AiJob& job) {
     Wh_Log(L"agy %s: status %S, exit %u, first text after %d ms, done after %d ms",
            job.suggestions ? L"suggestions" : L"answer", status.c_str(), exitCode,
            static_cast<int>(firstText), static_cast<int>(NowMs() - start));
+
+    if (status != "SUCCESS" && answer.empty() && !job.conversation.empty()) {
+        // The conversation can't be continued (deleted, say): start over.
+        Wh_Log(L"Couldn't continue agy conversation %s: %S", job.conversation.c_str(),
+               error.c_str());
+        job.conversation.clear();
+        RunAntigravityJob(job);
+        return;
+    }
+    if (status == "SUCCESS") {
+        job.conversationId = conversation;
+    }
 
     std::wstring note;
     if (status != "SUCCESS") {
@@ -14084,8 +14148,13 @@ class AskCard {
                 case AiEvent::Done:
                     turn.streaming = false;
                     chatJob_.reset();
+                    if (!message->conversation.empty()) {
+                        agyConversation_ = message->conversation;
+                        agyFingerprint_ = ChatFingerprint(ChatHistory());
+                    }
                     break;
                 case AiEvent::Error:
+                    agyConversation_.clear();  // It may hold a broken turn.
                     turn.streaming = false;
                     turn.error = true;
                     if (turn.text.empty()) {
@@ -14489,6 +14558,7 @@ class AskCard {
         if (chatJob_) {
             chatJob_->Cancel();
             chatJob_.reset();
+            agyConversation_.clear();  // It may hold half a turn.
         }
         chatId_ = 0;
         if (!turns_.empty() && turns_.back().streaming) {
@@ -14518,6 +14588,29 @@ class AskCard {
         Submit(question.text, now, true, question.prompt);
     }
 
+    std::vector<ChatTurn> ChatHistory() const {
+        std::vector<ChatTurn> history;
+        for (size_t i = 0; i + 1 < turns_.size(); i += 2) {
+            if (turns_[i].fromUser && !turns_[i + 1].error) {
+                history.push_back({true, ToUtf8(turns_[i].prompt.empty()
+                                                  ? turns_[i].text : turns_[i].prompt)});
+                history.push_back({false, ToUtf8(turns_[i + 1].text)});
+            }
+        }
+        return history;
+    }
+
+    std::string ChatFingerprint(const std::vector<ChatTurn>& history) const {
+        std::string fingerprint;
+        for (const Attachment& attachment : attachments_) {
+            fingerprint += std::to_string(attachment.id) + ",";
+        }
+        for (const ChatTurn& turn : history) {
+            fingerprint += (turn.fromUser ? "\x01" : "\x02") + turn.text;
+        }
+        return fingerprint;
+    }
+
     void Submit(std::wstring question, double now, bool keepInput = false,
                 std::wstring prompt = {}, bool quick = false) {
         question = Trim(question);
@@ -14541,12 +14634,12 @@ class AskCard {
             job->images.push_back(attachment.image);
         }
         job->context = ToUtf8(ContextText());
-        for (size_t i = 0; i + 1 < turns_.size(); i += 2) {
-            if (turns_[i].fromUser && !turns_[i + 1].error) {
-                job->history.push_back({true, ToUtf8(turns_[i].prompt.empty()
-                                                       ? turns_[i].text : turns_[i].prompt)});
-                job->history.push_back({false, ToUtf8(turns_[i + 1].text)});
-            }
+        job->history = ChatHistory();
+        // Continue this card's agy conversation only if it holds exactly
+        // this history about these selections.
+        if (job->antigravity && !job->history.empty() && !agyConversation_.empty() &&
+            ChatFingerprint(job->history) == agyFingerprint_) {
+            job->conversation = agyConversation_;
         }
         job->history.push_back({true, ToUtf8(prompt)});
 
@@ -16698,6 +16791,8 @@ class AskCard {
     std::vector<Chip> chips_;
     bool chipsLoading_ = false;
     bool suggestionsSlow_ = false;
+    std::wstring agyConversation_;  // This card's agy conversation.
+    std::string agyFingerprint_;    // ChatFingerprint of what it holds.
     double suggestionsStart_ = 0;
     std::shared_ptr<AiJob> chatJob_;
     std::shared_ptr<AiJob> suggestionsJob_;
