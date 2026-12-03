@@ -130,6 +130,22 @@ Firefox and Zen have been tried; the others share their engines. Like
 Chromium-based browsers, Firefox-based ones turn on their accessibility support
 when it's used.
 
+## Antigravity CLI
+
+With a Google AI plan, Magic Pointer can answer through Google's
+[Antigravity CLI](https://antigravity.google/docs/install/) (`agy`) instead of
+an API key. Antigravity can also search the web while it answers. Install it
+and run `agy` once to sign in: **Use Antigravity CLI** is on by default and
+takes over as soon as the mod finds `agy.exe`, in `%LOCALAPPDATA%\agy\bin`, on
+PATH or at **Antigravity CLI path**. The mod looks for it when it starts and
+when its settings change. Without it, the API key or the browser is used. **Antigravity model** and **Antigravity effort** choose how it answers;
+the default is Gemini 4 Hydrogen at Low effort.
+
+Each question starts `agy` in a sandbox, so answers take several seconds to
+start, more when it searches the web. Smart suggestions and Translate keep
+using the API key unless you turn on **Antigravity for Smart suggestions and
+Translate**. Every request is saved in Antigravity's own conversation history.
+
 ## Text recognition
 
 Every selection is read with the OCR built into Windows 10 and 11, entirely
@@ -153,6 +169,12 @@ Google, OpenAI or Anthropic when you use these features:
   every selection is uploaded as soon as you make or add it, even if you only
   intend to copy its text or search it with Lens. The suggestion request sends
   the selection images and text, without the card's conversation.
+* With **Use Antigravity CLI**, the same requests go to the `agy` program
+  signed in to your Google account instead. The mod saves the selections as
+  JPEG files in a new folder under your `%TEMP%`, runs `agy` there and passes
+  your question, the selection text and the conversation to it. It deletes
+  the folder when the answer is done. Antigravity sends them to Google, may
+  search the web for you, and keeps each request in its conversation history.
 * **Ask in Gemini** (also **Send** without an API key) opens
   `gemini.google.com/app` and puts your question and selection PNG files into
   a new draft. Attaching files can upload them before you send the draft; the
@@ -2312,6 +2334,41 @@ the problem. Include screenshots when useful and remove private content.
   - fast: "快速（建議）"
   - balanced: "均衡"
   - smart: "最聰明"
+- antigravity: true
+  $name: Use Antigravity CLI
+  $description: >-
+    Answer with the Antigravity CLI (agy) instead of an API key, using your
+    Google AI plan and Antigravity's tools such as web search. Install agy and
+    sign in once by running it. Answers start more slowly than with an API key.
+    Without agy installed, the API key or the browser is used as before
+- antigravityModel: gemini-4-hydrogen
+  $name: Antigravity model
+  $options:
+  - gemini-4-hydrogen: Gemini 4 Hydrogen
+  - gemini-4-neon: Gemini 4 Neon
+  - gemini-4-carbon: Gemini 4 Carbon
+  - claude-opus-5-5: Claude Opus 5.5
+  - claude-sonnet-5-5: Claude Sonnet 5.5
+- antigravityEffort: low
+  $name: Antigravity effort
+  $description: >-
+    How long the model thinks. Higher is slower. Carbon and the Claude models
+    go up to High
+  $options:
+  - low: Low
+  - medium: Medium
+  - high: High
+  - xhigh: Extra high
+- antigravityQuick: false
+  $name: Antigravity for Smart suggestions and Translate
+  $description: >-
+    Also use the Antigravity CLI for Smart suggestions and Translate. When off,
+    they use the API key, and are unavailable without one
+- antigravityPath: ""
+  $name: Antigravity CLI path
+  $description: >-
+    Optional. Full path of agy.exe. Leave empty to find it in
+    %LOCALAPPDATA%\agy\bin or on PATH
 - suggestions: false
   $name: Smart suggestions
   $description: >-
@@ -3193,6 +3250,12 @@ struct Settings {
     std::wstring screenshotFolder;
     std::wstring apiKey;
     std::wstring model;
+    bool antigravity = false;
+    std::wstring antigravityModel;
+    std::wstring antigravityEffort;
+    bool antigravityQuick = false;
+    std::wstring antigravityPath;
+    std::wstring antigravityProgram;  // agy.exe as found, or empty.
     bool suggestions = false;
     std::wstring translateTo;
 };
@@ -3213,6 +3276,8 @@ std::wstring GetApiKeySetting(PCWSTR name) {
     }
     return key;
 }
+
+std::wstring AntigravityProgram(const std::wstring& configuredPath);
 
 Settings LoadSettings() {
     Settings s;
@@ -3253,6 +3318,19 @@ Settings LoadSettings() {
     s.screenshotFolder = GetStringSetting(L"screenshotFolder");
     s.apiKey = GetApiKeySetting(L"apiKey");
     s.model = GetStringSetting(L"model");
+    s.antigravity = Wh_GetIntSetting(L"antigravity") != 0;
+    s.antigravityModel = GetStringSetting(L"antigravityModel");
+    s.antigravityEffort = GetStringSetting(L"antigravityEffort");
+    s.antigravityQuick = Wh_GetIntSetting(L"antigravityQuick") != 0;
+    s.antigravityPath = GetStringSetting(L"antigravityPath");
+    if (s.antigravity) {
+        s.antigravityProgram = AntigravityProgram(s.antigravityPath);
+        // On by default, so without agy fall back to the API key or browser.
+        s.antigravity = !s.antigravityProgram.empty();
+        if (!s.antigravity) {
+            Wh_Log(L"Antigravity CLI (agy.exe) not found, not using it");
+        }
+    }
     s.suggestions = Wh_GetIntSetting(L"suggestions") != 0;
     s.translateTo = GetStringSetting(L"translateTo");
     return s;
@@ -3292,12 +3370,22 @@ bool ActiveProvider(const Settings& settings, Provider& provider) {
     return true;
 }
 
+// Quick jobs are Smart suggestions and Translate.
+bool UsesAntigravity(bool quick) {
+    return g_settings.antigravity && (!quick || g_settings.antigravityQuick);
+}
+
 bool HasAiKey() {
-    return !g_settings.apiKey.empty();
+    return g_settings.antigravity || !g_settings.apiKey.empty();
+}
+
+bool HasQuickAi() {
+    return UsesAntigravity(true) || !g_settings.apiKey.empty();
 }
 
 std::wstring AssistantName() {
-    return ProviderName(ProviderOfKey(g_settings.apiKey));
+    return g_settings.antigravity ? L"Antigravity"
+                                  : ProviderName(ProviderOfKey(g_settings.apiKey));
 }
 
 bool SystemUsesDarkTheme() {
@@ -11474,16 +11562,27 @@ struct AiJob {
     std::string language;
     std::vector<ChatTurn> history;  // Ends with the new question.
     HWND notify = nullptr;
+    bool antigravity = false;  // Runs the Antigravity CLI instead of an API.
+    std::wstring effort;       // Antigravity effort.
     std::atomic<bool> canceled{false};
     std::atomic<HINTERNET> request{nullptr};
+    std::atomic<HANDLE> processGroup{nullptr};  // Job object holding agy.
+    std::wstring program;                       // agy.exe.
 
     void Cancel() {
         canceled = true;
         if (HINTERNET handle = request.exchange(nullptr)) {
             WinHttpCloseHandle(handle);  // Aborts a blocking read.
         }
+        if (HANDLE group = processGroup.exchange(nullptr)) {
+            CloseHandle(group);  // Kills agy and anything it started.
+        }
     }
 };
+
+std::wstring JobAssistantName(const AiJob& job) {
+    return job.antigravity ? L"Antigravity" : ProviderName(job.provider);
+}
 
 PCWSTR TierModel(Provider provider, int tier) {
     static const PCWSTR kModels[3][3] = {
@@ -11644,7 +11743,7 @@ std::string SystemInstruction(const AiJob& job) {
             "their screen they just selected.";
     } else if (job.images.empty()) {
         text =
-            "You are Magic Pointer, the " + ToUtf8(ProviderName(job.provider)) +
+            "You are Magic Pointer, the " + ToUtf8(JobAssistantName(job)) +
             " assistant built into the "
             "user's Windows PC. The user opened Magic Pointer and typed a "
             "question without selecting anything on their screen, so there is "
@@ -11656,7 +11755,7 @@ std::string SystemInstruction(const AiJob& job) {
             "line breaks.";
     } else {
         text =
-            "You are Magic Pointer, the " + ToUtf8(ProviderName(job.provider)) +
+            "You are Magic Pointer, the " + ToUtf8(JobAssistantName(job)) +
             " assistant built into the "
             "user's Windows PC. The user pointed at part of their screen and "
             "selected it; the attached image is exactly what they selected. "
@@ -12539,10 +12638,348 @@ std::vector<std::wstring> ParseSuggestions(const std::string& text) {
 constexpr int kSuggestionImageSize = 768;
 constexpr int kAnswerImageSize = 1536;
 
+////////////////////////////////////////////////////////////////////////////////
+// Antigravity CLI (agy): runs signed in to the user's Google account, so its
+// answers use their Google AI plan instead of an API key.
+
+std::wstring AntigravityProgram(const std::wstring& configuredPath) {
+    if (!configuredPath.empty()) {
+        const std::wstring path = ExpandVariables(configuredPath);
+        return IsFile(path) ? path : std::wstring();
+    }
+    // windhawk.exe may predate the PATH change made by agy's installer.
+    const std::wstring local = ExpandVariables(L"%LOCALAPPDATA%\\agy\\bin\\agy.exe");
+    if (IsFile(local)) {
+        return local;
+    }
+    WCHAR found[MAX_PATH];
+    const DWORD length = SearchPathW(nullptr, L"agy.exe", nullptr, MAX_PATH, found, nullptr);
+    return length > 0 && length < MAX_PATH ? std::wstring(found) : std::wstring();
+}
+
+std::string AntigravityPrompt(const AiJob& job, const std::vector<std::wstring>& files) {
+    std::string prompt = SystemInstruction(job);
+    if (!files.empty()) {
+        prompt += "\n\nWhat they selected is in the image file";
+        prompt += files.size() > 1 ? "s " : " ";
+        for (size_t i = 0; i < files.size(); i++) {
+            prompt += (i ? ", " : "") + ToUtf8(files[i]);
+        }
+        prompt += " in the current folder. Look at ";
+        prompt += files.size() > 1 ? "them" : "it";
+        prompt += " before answering, and never mention file names or paths.";
+    }
+    if (job.suggestions) {
+        return prompt + "\n\n" + SuggestionPrompt(job);
+    }
+    if (job.history.size() > 1) {
+        prompt += "\n\nThe conversation so far:";
+        for (size_t i = 0; i + 1 < job.history.size(); i++) {
+            prompt += job.history[i].fromUser ? "\n\nUser: " : "\n\nYou: ";
+            prompt += job.history[i].text;
+        }
+        prompt += "\n\nTheir new request:";
+    }
+    if (!job.history.empty()) {
+        prompt += "\n\n" + job.history.back().text;
+    }
+    return prompt;
+}
+
+bool WriteBytesToFile(const std::wstring& path, const std::vector<uint8_t>& bytes) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const bool ok = bytes.size() <= MAXDWORD &&
+                    WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()),
+                              &written, nullptr) &&
+                    written == bytes.size();
+    CloseHandle(file);
+    return ok;
+}
+
+void DeleteFolder(const std::wstring& folder) {
+    std::wstring from = folder;
+    from.push_back(L'\0');  // SHFileOperation takes a double-null-terminated list.
+    SHFILEOPSTRUCTW operation{};
+    operation.wFunc = FO_DELETE;
+    operation.pFrom = from.c_str();
+    operation.fFlags = FOF_NO_UI;
+    SHFileOperationW(&operation);
+}
+
+// Starts agy in `folder` with a pipe for its input and one for its output,
+// inside a job object that kills it, and anything it starts, when closed.
+bool StartAntigravity(AiJob& job,
+                      const std::wstring& folder,
+                      size_t inputSize,
+                      HANDLE& input,
+                      HANDLE& output,
+                      HANDLE& process) {
+    std::wstring command = L"\"" + job.program + L"\" --sandbox";
+    if (const std::wstring model = SanitizeModel(job.model); !model.empty()) {
+        command += L" --model " + model;
+    }
+    if (const std::wstring effort = SanitizeModel(job.effort); !effort.empty()) {
+        command += L" --effort " + effort;
+    }
+    command += job.suggestions ? L" --print-timeout 90s" : L" --print-timeout 10m";
+    command += L" --input-format stream-json --output-format stream-json -p=";
+
+    // Both pipes are large, so neither side can block the other: the input
+    // holds the whole prompt and the output a burst of events.
+    SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
+    HANDLE childInput = nullptr;
+    HANDLE childOutput = nullptr;
+    input = output = process = nullptr;
+    if (!CreatePipe(&childInput, &input, &inheritable,
+                    static_cast<DWORD>(std::min<size_t>(inputSize + 4096, 16 << 20)))) {
+        return false;
+    }
+    if (!CreatePipe(&output, &childOutput, &inheritable, 1 << 20)) {
+        CloseHandle(childInput);
+        CloseHandle(input);
+        return false;
+    }
+    SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(output, HANDLE_FLAG_INHERIT, 0);
+
+    // Hand agy only its own pipe ends, even if another thread starts a
+    // process at the same time.
+    HANDLE inherited[] = {childInput, childOutput};
+    SIZE_T listSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &listSize);
+    std::vector<uint8_t> listBuffer(listSize);
+    auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(listBuffer.data());
+    bool started = false;
+    PROCESS_INFORMATION info{};
+    if (InitializeProcThreadAttributeList(list, 1, 0, &listSize)) {
+        if (UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+                                      sizeof(inherited), nullptr, nullptr)) {
+            STARTUPINFOEXW startup{};
+            startup.StartupInfo.cb = sizeof(startup);
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = childInput;
+            startup.StartupInfo.hStdOutput = childOutput;
+            startup.StartupInfo.hStdError = childOutput;
+            startup.lpAttributeList = list;
+            started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
+                                     CREATE_NO_WINDOW | CREATE_SUSPENDED |
+                                         EXTENDED_STARTUPINFO_PRESENT,
+                                     nullptr, folder.c_str(), &startup.StartupInfo, &info);
+        }
+        DeleteProcThreadAttributeList(list);
+    }
+    CloseHandle(childInput);
+    CloseHandle(childOutput);
+
+    HANDLE group = started ? CreateJobObjectW(nullptr, nullptr) : nullptr;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!group ||
+        !SetInformationJobObject(group, JobObjectExtendedLimitInformation, &limits,
+                                 sizeof(limits)) ||
+        !AssignProcessToJobObject(group, info.hProcess)) {
+        if (started) {
+            Wh_Log(L"Couldn't put agy in a job object (%u)", GetLastError());
+            TerminateProcess(info.hProcess, 1);
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+        } else {
+            Wh_Log(L"Couldn't start %s (%u)", job.program.c_str(), GetLastError());
+        }
+        if (group) {
+            CloseHandle(group);
+        }
+        CloseHandle(input);
+        CloseHandle(output);
+        input = output = nullptr;
+        return false;
+    }
+    job.processGroup = group;
+    if (job.canceled) {
+        job.Cancel();  // Canceled before the group was there to close.
+    }
+    ResumeThread(info.hThread);
+    CloseHandle(info.hThread);
+    process = info.hProcess;
+    return true;
+}
+
+void RunAntigravityJob(AiJob& job) {
+    const std::wstring name = JobAssistantName(job);
+    auto fail = [&](const std::wstring& error) {
+        PostAiMessage(job, job.suggestions ? AiEvent::Suggestions : AiEvent::Error, error);
+    };
+    if (job.program.empty() || !IsFile(job.program)) {
+        fail(L"Couldn't find the Antigravity CLI (agy.exe). Install it and run agy "
+             L"once to sign in, or set its path in the mod's settings.");
+        return;
+    }
+
+    WCHAR temp[MAX_PATH + 1];
+    const DWORD tempLength = GetTempPathW(ARRAYSIZE(temp), temp);
+    const std::wstring folder =
+        std::wstring(temp, tempLength < ARRAYSIZE(temp) ? tempLength : 0) +
+        L"magic-pointer-agy-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(job.id) + L"-" + std::to_wstring(GetTickCount64());
+    if (tempLength == 0 || tempLength >= ARRAYSIZE(temp) ||
+        !CreateDirectoryW(folder.c_str(), nullptr)) {
+        fail(TrFormat(Str::ErrCouldntReach, name, std::to_wstring(GetLastError())));
+        return;
+    }
+
+    std::vector<std::wstring> files;
+    const HRESULT coInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    for (size_t i = 0; i < job.images.size() && !job.canceled; i++) {
+        std::vector<uint8_t> jpeg;
+        const Image scaled = DownscaleImage(
+            *job.images[i], job.suggestions ? kSuggestionImageSize : kAnswerImageSize);
+        const std::wstring file = L"selection-" + std::to_wstring(i + 1) + L".jpg";
+        if (EncodeImage(scaled, jpeg, true, 0.9f) &&
+            WriteBytesToFile(folder + L"\\" + file, jpeg)) {
+            files.push_back(file);
+        }
+    }
+    if (SUCCEEDED(coInit)) {
+        CoUninitialize();
+    }
+
+    std::string message = "{\"event\":\"user\",\"message\":{\"content\":";
+    AppendJsonString(message, AntigravityPrompt(job, files));
+    message += "}}\n";
+
+    HANDLE input = nullptr;
+    HANDLE output = nullptr;
+    HANDLE process = nullptr;
+    const double start = NowMs();
+    if (job.canceled ||
+        !StartAntigravity(job, folder, message.size(), input, output, process)) {
+        if (!job.canceled) {
+            fail(TrFormat(Str::ErrCouldntReach, name, std::to_wstring(GetLastError())));
+        }
+        DeleteFolder(folder);
+        return;
+    }
+    DWORD written = 0;
+    WriteFile(input, message.data(), static_cast<DWORD>(message.size()), &written, nullptr);
+    CloseHandle(input);  // One message, then end of input.
+
+    std::string answer;
+    std::string status;
+    std::string error;
+    double firstText = -1;
+    size_t shownSuggestions = 0;
+    auto onLine = [&](const std::string& line) {
+        Json root;
+        if (!ParseJson(line, root) || root.type != Json::Type::Object) {
+            if (line.rfind("error: ", 0) == 0) {
+                error = line.substr(7);  // agy also reports some errors as text.
+            }
+            return;
+        }
+        const std::string event = JsonText(root.Get("event"));
+        if (event == "result") {
+            status = JsonText(JsonPath(root, {"result", "status"}));
+            if (std::string text = JsonText(JsonPath(root, {"result", "error"}));
+                !text.empty()) {
+                error = std::move(text);
+            }
+            if (answer.empty()) {  // Answered without streaming it.
+                answer = JsonText(JsonPath(root, {"result", "response"}));
+                if (!answer.empty() && !job.suggestions) {
+                    PostAiMessage(job, AiEvent::Chunk, FromUtf8(answer));
+                }
+            }
+            return;
+        }
+        if (event != "step_update" ||
+            JsonText(JsonPath(root, {"step_update", "step_type"})) != "agent_response") {
+            return;
+        }
+        const std::string text = JsonText(JsonPath(root, {"step_update", "text_delta"}));
+        if (text.empty()) {
+            return;
+        }
+        if (firstText < 0) {
+            firstText = NowMs() - start;
+        }
+        answer += text;
+        if (!job.suggestions) {
+            PostAiMessage(job, AiEvent::Chunk, FromUtf8(text));
+            return;
+        }
+        std::vector<std::wstring> partial = ParsePartialSuggestions(answer);
+        if (partial.size() > shownSuggestions && partial.size() < 3) {
+            shownSuggestions = partial.size();
+            PostAiMessage(job, AiEvent::Suggestions, L"", std::move(partial), true);
+        }
+    };
+
+    std::string pending;
+    char buffer[8192];
+    DWORD read = 0;
+    while (!job.canceled && ReadFile(output, buffer, sizeof(buffer), &read, nullptr) &&
+           read > 0) {
+        pending.append(buffer, read);
+        for (size_t newline; (newline = pending.find('\n')) != std::string::npos;) {
+            std::string line = pending.substr(0, newline);
+            pending.erase(0, newline + 1);
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            onLine(line);
+        }
+    }
+    if (!pending.empty() && !job.canceled) {
+        onLine(pending);
+    }
+    CloseHandle(output);
+    WaitForSingleObject(process, 5000);
+    DWORD exitCode = 0;
+    GetExitCodeProcess(process, &exitCode);
+    CloseHandle(process);
+    if (HANDLE group = job.processGroup.exchange(nullptr)) {
+        CloseHandle(group);
+    }
+    DeleteFolder(folder);
+    if (job.canceled) {
+        return;
+    }
+    Wh_Log(L"agy %s: status %S, exit %u, first text after %d ms, done after %d ms",
+           job.suggestions ? L"suggestions" : L"answer", status.c_str(), exitCode,
+           static_cast<int>(firstText), static_cast<int>(NowMs() - start));
+
+    std::wstring note;
+    if (status != "SUCCESS") {
+        note = !error.empty()     ? name + L": " + FromUtf8(error)
+               : status.empty()   ? TrFormat(Str::ErrCouldntReach, name,
+                                             std::to_wstring(exitCode))
+                                  : TrFormat(Str::ErrNoAnswer, name);
+    } else if (answer.empty()) {
+        note = TrFormat(Str::ErrNoAnswer, name);
+    }
+    if (job.suggestions) {
+        PostAiMessage(job, AiEvent::Suggestions, note,
+                      note.empty() ? ParseSuggestions(answer)
+                                   : ParsePartialSuggestions(answer));
+        return;
+    }
+    PostAiMessage(job, note.empty() ? AiEvent::Done : AiEvent::Error, note);
+}
+
 DWORD WINAPI AiThreadProc(LPVOID param) {
     std::unique_ptr<std::shared_ptr<AiJob>> holder(
         static_cast<std::shared_ptr<AiJob>*>(param));
     AiJob& job = **holder;
+    if (job.antigravity) {
+        RunAntigravityJob(job);
+        g_helperThreads--;
+        return 0;
+    }
 
     std::vector<std::string> images;
     const HRESULT coInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -12765,7 +13202,18 @@ HWND g_messageWindow;
 uint32_t g_lastRequestId;
 uint32_t g_lastAttachmentId;
 
-std::shared_ptr<AiJob> NewAiJob(bool suggestions) {
+std::shared_ptr<AiJob> NewAiJob(bool suggestions, bool quick = false) {
+    if (UsesAntigravity(suggestions || quick)) {
+        auto job = std::make_shared<AiJob>();
+        job->id = ++g_lastRequestId;
+        job->suggestions = suggestions;
+        job->antigravity = true;
+        job->model = g_settings.antigravityModel;
+        job->effort = g_settings.antigravityEffort;
+        job->program = g_settings.antigravityProgram;
+        job->notify = g_messageWindow;
+        return job;
+    }
     Provider provider;
     if (!ActiveProvider(g_settings, provider)) {
         return nullptr;
@@ -13582,8 +14030,10 @@ class AskCard {
         }
         if (chipsLoading_) {
             const double waited = now - suggestionsStart_;
-            if ((chips_.empty() && waited > kSuggestionsPatienceMs) ||
-                waited > kSuggestionsLimitMs) {
+            // ponytail: agy starts a whole agent per request, so it gets 3x the time.
+            const double scale = suggestionsSlow_ ? 3.0 : 1.0;
+            if ((chips_.empty() && waited > kSuggestionsPatienceMs * scale) ||
+                waited > kSuggestionsLimitMs * scale) {
                 Wh_Log(L"Suggestions took too long");
                 CancelSuggestions();
                 if (chips_.empty()) {
@@ -14018,6 +14468,7 @@ class AskCard {
         }
         suggestionsJob_ = StartAiJob(job);
         if (suggestionsJob_) {
+            suggestionsSlow_ = job->antigravity;
             suggestionsId_ = job->id;
             suggestionsStart_ = now;
             chipsLoading_ = true;
@@ -14068,7 +14519,7 @@ class AskCard {
     }
 
     void Submit(std::wstring question, double now, bool keepInput = false,
-                std::wstring prompt = {}) {
+                std::wstring prompt = {}, bool quick = false) {
         question = Trim(question);
         if (question.empty() || !open_ || IsGenerating()) {
             return;
@@ -14076,7 +14527,7 @@ class AskCard {
         if (prompt.empty()) {
             prompt = question;
         }
-        auto job = NewAiJob(false);
+        auto job = NewAiJob(false, quick);
         if (!job) {
             AskInBrowser(now, prompt);
             Update(now);
@@ -14122,7 +14573,7 @@ class AskCard {
 
     void Translate(double now) {
         Submit(TrFormat(Str::TranslateTo, TranslationLanguageName()), now, true,
-               TranslatePrompt(TranslationLanguage()));
+               TranslatePrompt(TranslationLanguage()), true);
     }
 
     void Activate(int hit, double now) {
@@ -15236,7 +15687,7 @@ class AskCard {
         if (hasImage) {
             buttons.push_back(kHitLens);
         }
-        if (hasKey && hasImage) {
+        if (HasQuickAi() && hasImage) {
             buttons.push_back(kHitTranslate);
         }
         if (hasImage) {
@@ -16246,6 +16697,7 @@ class AskCard {
     std::vector<CardTurn> turns_;
     std::vector<Chip> chips_;
     bool chipsLoading_ = false;
+    bool suggestionsSlow_ = false;
     double suggestionsStart_ = 0;
     std::shared_ptr<AiJob> chatJob_;
     std::shared_ptr<AiJob> suggestionsJob_;
