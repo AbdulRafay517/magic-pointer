@@ -58,6 +58,12 @@ If the chosen model isn't available, a faster one answers instead.
 **Smart suggestions** are optional and disabled by default. When enabled,
 the assistant suggests up to three things to do with each selection.
 
+With a Google AI plan, Magic Pointer answers through Google's
+[Antigravity CLI](https://antigravity.google/docs/install/) (`agy`) instead of
+an API key, with web search included. Install `agy` and run it once to sign in;
+**Use Antigravity CLI** is on by default and takes over once `agy` is found. Choose the model (Gemini 4 Hydrogen by default) and its effort in
+the settings. Answers start more slowly than with an API key.
+
 ## Languages
 
 The hint, the card, its buttons and its messages appear in your Windows display
@@ -80,7 +86,8 @@ Text recognition runs locally. Gemini and Google Lens actions send the selected
 content to Google's services. With an API key, asking, suggestions and
 Translate send it to the service that owns the key: Google, OpenAI or
 Anthropic. Enabling Smart suggestions with an API key sends each selection to
-that service automatically. See the
+that service automatically. With the Antigravity CLI, they go to Google
+through `agy`, which keeps them in its conversation history. See the
 [mod documentation](https://windhawk.net/mods/magic-pointer) for the full privacy
 and temporary-file details.
 
